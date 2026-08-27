@@ -25,9 +25,11 @@ that parses slightly less YAML.
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from contextlib import contextmanager
@@ -66,6 +68,14 @@ LOCK_DIR = STATE_DIR / ".locks"
 #: Staging tree. New skills and proposed patches land here for review; nothing
 #: reaches SKILLS_DIR until the user approves it.
 PENDING_DIR = STATE_DIR / "pending"
+
+#: Where :func:`verify_writes` parks untracked files it pulls out of the live
+#: tree. An untracked file has no git object behind it, so removing it is the
+#: only irreversible act in the safety kernel -- and the kernel cannot tell a
+#: rogue fork write from a skill the user installed by hand this session. It
+#: quarantines instead of deleting so the boundary still holds and a wrong
+#: guess stays one ``mv`` from undone.
+QUARANTINE_DIR = STATE_DIR / "quarantine"
 
 #: Scratch trees handed to the fork. Deliberately OUTSIDE ~/.claude: Claude Code
 #: treats its own config directory as sensitive and refuses Write there no
@@ -567,26 +577,102 @@ def changed_paths() -> List[tuple[str, Path]]:
     return entries
 
 
-def verify_writes() -> List[str]:
-    """Revert anything the fork wrote outside the allowlist.
+def _fingerprint(path: Path) -> str:
+    """Cheap content identity for attribution. Empty when unreadable."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def snapshot_writes() -> Dict[str, str]:
+    """Fingerprint every uncommitted path under SKILLS_DIR, before the fork runs.
+
+    This is what makes :func:`verify_writes` able to tell *who wrote what*.
+    Without it the check compares against git HEAD alone, which cannot separate
+    "the fork just created this" from "the user installed this an hour ago and
+    it is not committed yet" -- and the second is not the fork's to revert.
+
+    Only uncommitted paths are walked, which is a handful of files in the normal
+    case, so hashing them is cheaper than the fork it precedes.
+    """
+    return {str(path): _fingerprint(path) for _, path in changed_paths()}
+
+
+def quarantine_root() -> Path:
+    """Resolved at call time, not import time, so STATE_DIR stays overridable.
+
+    The module constant is the documented location; tests and rehearsals point
+    STATE_DIR at a scratch tree, and a root frozen at import would send their
+    quarantined files into the user's real state directory.
+    """
+    return STATE_DIR / "quarantine"
+
+
+def quarantine(path: Path, relative: str) -> Optional[Path]:
+    """Move an untracked violating file out of the live tree, preserving it.
+
+    Returns where it landed, or ``None`` if it could not be moved -- in which
+    case the caller leaves the file alone rather than destroying it.
+    """
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    destination = quarantine_root() / stamp / relative
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(path), str(destination))
+        return destination
+    except (OSError, shutil.Error):
+        return None
+
+
+def verify_writes(baseline: Optional[Dict[str, str]] = None) -> List[str]:
+    """Revert anything written under SKILLS_DIR outside the allowlist.
 
     This is the security boundary. Returns the reverted paths so callers can log
-    the violation -- a fork that trips this is a signal worth surfacing, not a
-    routine occurrence.
+    the violation -- tripping this is a signal worth surfacing, not a routine
+    occurrence.
+
+    Two kinds of write, two different reversals, and the difference matters:
+
+    - **Tracked** file: ``git checkout`` restores the committed bytes. The
+      previous content is in the object store, so this is free to be wrong.
+    - **Untracked** file: there is no object to restore from, so removing it is
+      irreversible. This used to ``unlink()``, on the reasoning that the fork
+      never writes to SKILLS_DIR and so the branch was unreachable. It is
+      reachable: the *user's own session* writes here whenever they install a
+      skill by hand, and those files are untracked and unmarked and look
+      exactly like a rogue fork write. Three hand-installed skills and
+      ``agent-reach`` were destroyed this way before anyone noticed, because a
+      protected skill is never queued and so is never restored by the approval
+      pass that silently rescued its auto-managed neighbours.
+
+    Quarantining keeps the boundary intact -- the write still does not take
+    effect -- while making a wrong guess recoverable, which is the standard the
+    rest of this system already holds itself to for deletion.
+
+    ``baseline`` is a :func:`snapshot_writes` mapping taken before the fork
+    started. Anything already present and byte-identical then was not written by
+    this run, so it is left strictly alone -- a skill the user installed by hand
+    is none of this function's business, whether or not it carries the marker.
+    Callers that pass nothing get the old, unattributed behaviour; both real
+    call sites pass one.
     """
+    baseline = baseline or {}
     violations: List[str] = []
     for status, path in changed_paths():
         if not violates_allowlist(path):
             continue
-        violations.append(str(path))
+        key = str(path)
+        if key in baseline and baseline[key] == _fingerprint(path):
+            # Predates the fork and is unchanged: the user's, not ours.
+            continue
         relative = str(path.relative_to(SKILLS_DIR))
         if status == "??":
-            try:
-                path.unlink()
-            except OSError:
-                pass
+            if quarantine(path, relative) is None:
+                continue
         else:
             _git("checkout", "--", relative)
+        violations.append(str(path))
     return violations
 
 

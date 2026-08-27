@@ -203,6 +203,102 @@ def test_verify_writes_reverts_new_unmarked_skill(repo):
     assert not (repo / "sneaky" / "SKILL.md").exists()
 
 
+def test_verify_writes_leaves_user_installed_skills_alone(repo):
+    """A skill the user installed before the fork ran must not be touched.
+
+    This is the requirement the whole check exists to not violate. Attribution,
+    not marker state, decides: an unmarked skill sitting uncommitted in
+    SKILLS_DIR when the fork started is the user's install, and reverting it --
+    deleting it, quarantining it, anything -- is out of scope. Comparing against
+    git HEAD alone cannot see the difference, which is how three hand-installed
+    skills and ``agent-reach`` were destroyed.
+    """
+    path = make_skill(repo, "hand-installed", UNMARKED)
+    original = path.read_text(encoding="utf-8")
+
+    baseline = guard.snapshot_writes()
+    violations = guard.verify_writes(baseline)
+
+    assert violations == []
+    assert path.read_text(encoding="utf-8") == original
+    assert not list(guard.quarantine_root().rglob("SKILL.md"))
+
+
+def test_verify_writes_still_reverts_what_the_fork_wrote(repo):
+    """Attribution must not blunt the boundary: post-baseline writes still go."""
+    baseline = guard.snapshot_writes()
+    make_skill(repo, "fork-wrote-this", UNMARKED)
+
+    violations = guard.verify_writes(baseline)
+
+    assert len(violations) == 1
+    assert not (repo / "fork-wrote-this" / "SKILL.md").exists()
+
+
+def test_verify_writes_reverts_fork_edit_to_untracked_user_skill(repo):
+    """Present at baseline but *changed* since: attributable, so reverted."""
+    path = make_skill(repo, "hand-installed", UNMARKED)
+    baseline = guard.snapshot_writes()
+    path.write_text(UNMARKED + "\nFORK WAS HERE\n", encoding="utf-8")
+
+    violations = guard.verify_writes(baseline)
+
+    assert len(violations) == 1
+    assert not path.exists()
+    parked = list(guard.quarantine_root().rglob("hand-installed/SKILL.md"))
+    assert len(parked) == 1
+    assert "FORK WAS HERE" in parked[0].read_text(encoding="utf-8")
+
+
+def test_verify_writes_restores_committed_user_skill_from_git(repo):
+    """A tracked user skill the fork edits is restored, not parked."""
+    path = make_skill(repo, "committed", UNMARKED)
+    guard.commit("baseline")
+    baseline = guard.snapshot_writes()
+    path.write_text(UNMARKED + "\nFORK WAS HERE\n", encoding="utf-8")
+
+    violations = guard.verify_writes(baseline)
+
+    assert len(violations) == 1
+    assert path.read_text(encoding="utf-8") == UNMARKED
+
+
+def test_verify_writes_quarantines_rather_than_destroys(repo):
+    """An untracked violating file must survive its own reversal.
+
+    Regression: this branch used to ``unlink()``, on the reasoning that the fork
+    never writes to SKILLS_DIR. The user's own session writes there whenever
+    they install a skill by hand, and those files are untracked and unmarked and
+    indistinguishable from a rogue fork write. Three hand-installed skills and
+    ``agent-reach`` were destroyed before anyone noticed, because a protected
+    skill is never queued and so is never restored by the approval pass.
+    """
+    path = make_skill(repo, "hand-installed", UNMARKED)
+    original = path.read_text(encoding="utf-8")
+
+    violations = guard.verify_writes()
+
+    # The boundary still holds: the write does not take effect.
+    assert len(violations) == 1
+    assert not path.exists()
+
+    # But it is recoverable, which is the whole point.
+    copies = list(guard.quarantine_root().rglob("hand-installed/SKILL.md"))
+    assert len(copies) == 1, "the reverted file should be parked, not deleted"
+    assert copies[0].read_text(encoding="utf-8") == original
+
+
+def test_verify_writes_reports_nothing_when_it_cannot_quarantine(repo, monkeypatch):
+    """A file it fails to park is left alone, never half-removed."""
+    path = make_skill(repo, "hand-installed", UNMARKED)
+    monkeypatch.setattr(guard, "quarantine", lambda *a, **k: None)
+
+    violations = guard.verify_writes()
+
+    assert violations == []
+    assert path.exists()
+
+
 def test_verify_writes_reverts_edit_to_unmarked_skill(repo):
     path = make_skill(repo, "handwritten", UNMARKED)
     guard.commit("baseline")

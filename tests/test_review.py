@@ -7,6 +7,7 @@ whatever the fork writes, the guard has the last word.
 
 from __future__ import annotations
 
+import shutil
 import json
 import os
 import stat
@@ -1305,3 +1306,49 @@ def test_refine_says_when_skill_creator_is_only_a_marketplace_clone(env, monkeyp
     out = capsys.readouterr().out
     assert "marketplace clone" in out
     assert "claude plugin install skill-creator" in out
+
+
+def test_normalize_does_not_claim_a_preexisting_skill(env):
+    """A skill that was already live is never stamped as the loop's own.
+
+    Regression: ownership was decided by reading SKILLS_DIR *after* the fork,
+    and ``verify_writes`` used to delete the user's uncommitted skill installs
+    moments before this ran. With the evidence gone, this concluded the loop had
+    just created them and stamped ``autoManaged: true`` onto six skills it did
+    not write -- which then let the loop rewrite third-party content freely.
+    """
+    body = "---\nname: vendored\ndescription: installed by the user.\n---\n\nBody.\n"
+
+    live = guard.SKILLS_DIR / "vendored"
+    live.mkdir(parents=True)
+    (live / "SKILL.md").write_text(body, encoding="utf-8")
+
+    preexisting = review.live_skills()
+    assert "vendored" in preexisting
+
+    work = guard.WORK_DIR / "vendored"
+    work.mkdir(parents=True)
+    (work / "SKILL.md").write_text(body, encoding="utf-8")
+
+    # The exact hazard: the live copy is gone by the time normalize runs.
+    shutil.rmtree(live)
+
+    review.normalize_new_skills("session-abc", preexisting)
+
+    assert "autoManaged" not in (work / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_normalize_still_claims_a_genuinely_new_skill(env):
+    """The marker must still land on something the loop actually created."""
+    preexisting = review.live_skills()
+
+    work = guard.WORK_DIR / "invented"
+    work.mkdir(parents=True)
+    (work / "SKILL.md").write_text(
+        "---\nname: invented\ndescription: written by the loop.\n---\n\nBody.\n",
+        encoding="utf-8",
+    )
+
+    review.normalize_new_skills("session-abc", preexisting)
+
+    assert "autoManaged: true" in (work / "SKILL.md").read_text(encoding="utf-8")

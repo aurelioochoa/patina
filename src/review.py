@@ -27,7 +27,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -446,7 +446,18 @@ _METADATA_LINE = re.compile(r"^metadata:\s*$", re.MULTILINE)
 _FRONTMATTER_OPEN = re.compile(r"\A---\r?\n")
 
 
-def normalize_new_skills(session_id: str) -> None:
+def live_skills() -> Set[str]:
+    """Names of skills present in SKILLS_DIR right now."""
+    if not guard.SKILLS_DIR.is_dir():
+        return set()
+    return {
+        child.name
+        for child in guard.SKILLS_DIR.iterdir()
+        if (child / "SKILL.md").exists()
+    }
+
+
+def normalize_new_skills(session_id: str, preexisting: Optional[Set[str]] = None) -> None:
     """Force the ownership marker and real session id onto newly written skills.
 
     Two corrections, both because the prompt cannot be trusted to be followed:
@@ -457,11 +468,21 @@ def normalize_new_skills(session_id: str) -> None:
     - ``autoManaged``: a skill the loop wrote but did not mark would, once
       approved, be permanently unpatchable by the loop -- it would look
       hand-written forever. If the loop created it, it owns it.
+
+    "The loop created it" is decided against ``preexisting`` -- the live skill
+    names captured *before* the fork ran -- not against the live tree as it
+    stands now. Reading it live made ownership depend on the order two functions
+    happen to run in: ``verify_writes`` used to delete the user's uncommitted
+    skill installs moments earlier, so this saw no SKILL.md, concluded the loop
+    had just created them, and stamped the marker onto six skills it did not
+    write. A skill that was there when the run started is never a creation of
+    that run, whatever the tree looks like afterwards.
     """
     queued = pending.proposals()
+    preexisting = live_skills() if preexisting is None else preexisting
     for path in guard.WORK_DIR.rglob("SKILL.md"):
         skill = path.parent.name
-        if (guard.SKILLS_DIR / skill / "SKILL.md").exists():
+        if skill in preexisting or (guard.SKILLS_DIR / skill / "SKILL.md").exists():
             continue  # a patch, not a creation -- leave its frontmatter alone
         if skill in queued:
             # Seeded from the queue, so it was created by an earlier session and
@@ -658,6 +679,12 @@ def review(
         return 0
 
     pending.prepare_work_tree()
+    # Taken before any fork is spawned, so anything already sitting uncommitted
+    # in SKILLS_DIR is provably not this run's doing and stays untouched.
+    baseline = guard.snapshot_writes()
+    # Ownership is decided against this, not against the tree after the fork:
+    # a skill that was already here is never this run's creation.
+    preexisting = live_skills()
 
     with guard.lock(f"review-{guard.project_slug(cwd)}") as acquired:
         if not acquired:
@@ -780,10 +807,12 @@ def review(
                     "place", guard.PLACE_MAX_USD)
 
         # The fork never saw SKILLS_DIR, so there is nothing to revert there.
-        # verify_writes stays as a cheap assertion that this remains true.
-        violations = guard.verify_writes()
+        # verify_writes stays as a cheap assertion that this remains true --
+        # and it is given the pre-fork baseline, because the assertion used to
+        # fire on the *user's* uncommitted skill installs and destroy them.
+        violations = guard.verify_writes(baseline)
         reply = outcome.text
-        normalize_new_skills(session_id)
+        normalize_new_skills(session_id, preexisting)
         queued = pending.capture(session_id, summary=reply[:500], claims=lessons)
         sha = None
 

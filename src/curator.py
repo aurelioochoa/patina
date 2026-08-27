@@ -327,6 +327,9 @@ def curate() -> int:
 
     guard.ensure_skills_repo()
     pending.prepare_work_tree()
+    # Taken before the fork exists, so anything already sitting uncommitted in
+    # SKILLS_DIR is provably not this run's doing and stays untouched.
+    baseline = guard.snapshot_writes()
     try:
         result = run_fork(build_prompt())
     except subprocess.TimeoutExpired:
@@ -336,7 +339,7 @@ def curate() -> int:
         review_mod.log({"event": "error", "reason": "claude binary not found"})
         return 0
 
-    violations = guard.verify_writes()
+    violations = guard.verify_writes(baseline)
     outcome = guard.parse_fork_result(result.stdout)
     report = outcome.structured if isinstance(outcome.structured, dict) else {}
     actions = report.get("actions") if isinstance(report.get("actions"), list) else []
