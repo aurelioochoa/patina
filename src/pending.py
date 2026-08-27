@@ -1185,7 +1185,8 @@ def cmd_decide(
             else reject(entry_id)
         )
         if ok:
-            print(f"{action}d: {entry_id}")
+            # Not f"{action}d": that spells "rejectd".
+            print(f"{'approved' if action == 'approve' else 'rejected'}: {entry_id}")
             done += 1
         elif not get(entry_id):
             print(f"not found: {entry_id}", file=sys.stderr)
