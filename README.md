@@ -6,6 +6,9 @@
   <strong>Claude Code forgets everything when a session ends.<br>This remembers the parts worth keeping.</strong>
 </p>
 
+> [!WARNING]
+> **Deprecated.** This plugin is no longer maintained and the repository is archived (read-only). Existing installs keep working, but it will receive no further updates or fixes.
+
 <p align="center">
   <a href="#español">🇪🇸 Léeme en español</a> ·
   <a href="#quick-start">Quick start</a> ·
@@ -454,6 +457,9 @@ and the notes on regenerating them are in
 ---
 
 ## Español
+
+> [!WARNING]
+> **Obsoleto.** Este plugin ya no recibe mantenimiento y el repositorio está archivado (solo lectura). Las instalaciones existentes siguen funcionando, pero no recibirán más actualizaciones ni correcciones.
 
 **Claude Code olvida todo al terminar una sesión. Esto recuerda lo que vale la pena.**
 
